@@ -1,0 +1,63 @@
+name: Verify Linux-runner public Whop buyer downloads
+on:
+  push:
+    branches: [codex/accept-whop-downloads-0421]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download Windows and Intel Mac ZIPs without signing in
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures
+          import datetime
+          import hashlib
+          import json
+          import urllib.request
+          
+          BASE = 'https://adaptive-trading-live-downloads.xiaotianshu731.workers.dev/'
+          PACKAGES = {
+              'Windows-x64': ('0.4.2.1-customer', 121944334, 'b60294e32cf25f7a1f99e984784d2542fe05720380b9bfa9733c2b3781118515'),
+              'Mac-x64': ('0.4.2.1-customer', 125628951, '05973c93a9666d8d33c89ffb763c593099233dbf1ffbf9a42d0d013ea6c2f408'),
+              'Linux-x64': ('0.4.2-1-customer', 108820999, '0008234a4b8d77fc0d0c60afce7e7f3d2dc8232bc7f6e902ed4ec589607e859a'),
+              'Mac-arm64': ('0.4.1-customer', 121586121, 'cc653d3da44f7ffd911be9e45f53cf74960caeb9de60ee22249b5edd702d4db6'),
+          }
+          
+          
+          def check(target, method):
+              version, expected_length, expected_hash = PACKAGES[target]
+              name = 'AdaptiveTradingBot-Live-Buyer-' + target + '.zip'
+              url = BASE + name
+              req = urllib.request.Request(url, method=method, headers={'User-Agent': 'Adaptive-Independent-Download-Verification/1', 'Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req, timeout=120) as response:
+                  assert response.status == 200 and response.geturl() == url
+                  assert int(response.headers.get('Content-Length', -1)) == expected_length
+                  assert response.headers.get('X-Package-Version') == version
+                  assert response.headers.get('X-Package-SHA256') == expected_hash
+                  assert name in response.headers.get('Content-Disposition', '')
+                  record={'url':url,'method':method,'version':version,'http':response.status,
+                          'declaredBytes':expected_length,'declaredSha256':expected_hash,'ray':response.headers.get('CF-Ray')}
+                  if method == 'GET':
+                      checksum = hashlib.sha256()
+                      total = 0
+                      while chunk := response.read(1024 * 1024):
+                          if not total:
+                              assert chunk.startswith(b'PK\x03\x04')
+                          total += len(chunk)
+                          checksum.update(chunk)
+                      assert total == expected_length and checksum.hexdigest() == expected_hash
+                      record.update(bytes=total,sha256=checksum.hexdigest())
+                  return record
+          
+          
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              heads = [pool.submit(check, target, 'HEAD') for target in PACKAGES]
+              downloads = [pool.submit(check, target, 'GET') for target in ('Windows-x64','Mac-x64')]
+              result={'heads':[future.result() for future in heads],
+                      'fullDownloads':[future.result() for future in downloads],
+                      'verifiedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+          print('WHOP_VERIFIED='+json.dumps(result,separators=(',',':')), flush=True)
+          PY
