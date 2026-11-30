@@ -1,0 +1,103 @@
+name: Verify supplied Intel Mac customer archive
+on:
+  push:
+    branches: [codex/accept-mac-intel-buyer-0421]
+permissions: {}
+jobs:
+  verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - name: Verify exact buyer download and open its two workspaces
+        shell: bash
+        env:
+          CUSTOMER_ZIP: 'https://github.com/tianshuxiao497-a11y/fuckubaby/releases/download/v0.4.2.1-live-customer-mac-intel/AdaptiveTradingBot-Live-Buyer-Mac-x64-0.4.2.1.zip'
+          CUSTOMER_SHA256: '05973c93a9666d8d33c89ffb763c593099233dbf1ffbf9a42d0d013ea6c2f408'
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import platform
+          import plistlib
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          
+          def digest(path):
+              digest_hash = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for piece in iter(lambda: stream.read(1024 * 1024), b''):
+                      digest_hash.update(piece)
+              return digest_hash.hexdigest()
+          
+          
+          def run(*args, **kwargs):
+              return subprocess.run(args, check=True, **kwargs)
+          
+          
+          def assess(*args):
+              result = subprocess.run(args, capture_output=True, text=True)
+              return {'exitCode': result.returncode, 'details': (result.stdout + result.stderr)[-1900:]}
+          
+          
+          assert platform.system() == 'Darwin' and platform.machine() == 'x86_64'
+          root = Path(tempfile.mkdtemp(dir=os.environ['RUNNER_TEMP']))
+          zip_path = root / 'customer.zip'
+          run('/usr/bin/curl', '--fail', '--location', '--silent', '--show-error',
+              '--proto', '=https', '--proto-redir', '=https', '--max-time', '300',
+              '--retry', '2', '--output', str(zip_path), os.environ['CUSTOMER_ZIP'])
+          expected = os.environ['CUSTOMER_SHA256']
+          assert digest(zip_path) == expected, 'Buyer ZIP SHA-256 mismatch'
+          expanded = root / 'unpacked'
+          run('/usr/bin/ditto', '-x', '-k', zip_path, expanded)
+          app, = expanded.glob('*.app')
+          contents = app / 'Contents'
+          meta = plistlib.loads((contents / 'Info.plist').read_bytes())
+          assert meta['CFBundleIdentifier'] == 'com.adaptivetradingbot.live.customer'
+          assert meta['CFBundleShortVersionString'] == meta['CFBundleVersion'] == '0.4.2.1'
+          exe = contents / 'MacOS' / meta['CFBundleExecutable']
+          arch = run('/usr/bin/lipo', '-archs', exe, capture_output=True, text=True).stdout.strip()
+          assert arch == 'x86_64' and os.access(exe, os.X_OK)
+          resources = contents / 'Resources'
+          assert digest(resources / 'app.asar') == '01031b7731b9588aee359380da447ea845a8f7d2cbc5036f9156a2445ba54045'
+          runtime = resources / 'app-runtime'
+          manifest_path = runtime / 'RUNTIME-MANIFEST.json'
+          assert digest(manifest_path) == 'a946650201591345f993212b7499998eb8708128bfe5e8cc751e1a8f165d9194'
+          manifest = json.loads(manifest_path.read_text())
+          for item in manifest['files']:
+              f = (runtime / item['path']).resolve()
+              assert f.is_relative_to(runtime.resolve()) and digest(f) == item['sha256'], item['path']
+          cfg = json.loads((runtime/'products/live-customer-license/license-config.json').read_text())
+          cfg_bytes = json.dumps(cfg, sort_keys=True, separators=(',', ':')).encode()
+          assert hashlib.sha256(cfg_bytes).hexdigest() == '466ddc1321e9e6abe4b743ab78567d29225e97b1f49289de31af801186389a02'
+          codesign = assess('/usr/bin/codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
+          gatekeeper = assess('/usr/sbin/spctl', '--assess', '--type', 'execute', '--verbose=2', app)
+          print('Signing assessment', json.dumps({'codesign': codesign, 'gatekeeper': gatekeeper}), flush=True)
+          # LaunchServices opens the supplied bundle as the runner's regular user. No
+          # signing, quarantine edits or changes to macOS policy are made for this test.
+          qa = root / 'self-test'
+          qa.mkdir()
+          proc = subprocess.run(['/usr/bin/open', '-n', '-W', '-a', app, '--args', '--self-test=' + str(qa)],
+                                timeout=150, check=False)
+          record = qa / 'RESULT.json'
+          if proc.returncode or not record.exists():
+              error = qa / 'FAILED.txt'
+              if error.is_file():
+                  print(error.read_text(errors='replace')[:1600], flush=True)
+              raise RuntimeError('LaunchServices or application self-test failed, open returned ' + str(proc.returncode))
+          q = json.loads(record.read_text())
+          assert q['version'] == '0.4.2.1-customer' and q['platform'] == 'darwin' and q['arch'] == 'x64'
+          assert all(q[k] is True for k in ('passed','twoWorkspaces','uiFontLoaded','syntheticInterfaceOnly',
+                                            'unconfiguredStartBlocked','unlicensedStartBlocked','customerSubscriptionIntegrated'))
+          assert q['realAccountReads'] == q['exchangeOrders'] == 0
+          assert all(all(q['renderer'][scope][k] is True for k in ('externalImport','nodeDisabled','startDisabled'))
+                     for scope in ('spot', 'futures'))
+          assert all(q['settingsRoundTrip'][k] is True for k in ('restored','localTarget','exchangeValue','summaryVisible',
+                     'detailsCollapsed','contractLimits','manualPosition','orderCounts','makerDefault','makerRestored'))
+          assert all(q['tradeReporting'][k] is True for k in ('perOrder','roundTrip','fees','funding','longLeg',
+                     'shortLeg','estimatedExitSeparate','unknownNotZero'))
+          print('MAC_ACCEPTANCE=' + json.dumps({'sha256': expected, 'bytes': zip_path.stat().st_size, 'result': q,
+                'system': platform.mac_ver()[0], 'executableArch': arch, 'signing': codesign,
+                'gatekeeper': gatekeeper}, separators=(',',':'), ensure_ascii=True), flush=True)
+          PY
