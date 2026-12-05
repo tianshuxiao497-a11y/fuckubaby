@@ -1,0 +1,109 @@
+name: Verify Linux-runner public Whop buyer downloads
+on:
+  push:
+    branches: [codex/accept-whop-downloads-0422]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download four released buyer ZIPs without signing in
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import datetime, timezone
+          from hashlib import sha256
+          import json
+          from pathlib import Path
+          import plistlib
+          import re
+          from tempfile import TemporaryFile
+          import time
+          from urllib.request import ProxyHandler, Request, build_opener
+          from zipfile import ZipFile
+          
+          
+          BASE = 'https://adaptive-trading-live-downloads.xiaotianshu731.workers.dev/'
+          SYSTEMS = {('Mac', 'arm64'): 'darwin', ('Mac', 'x64'): 'darwin',
+                     ('Linux', 'x64'): 'linux', ('Windows', 'x64'): 'win32'}
+          
+          
+          def check(value, message):
+              if not value:
+                  raise ValueError(message)
+          
+          def inspect_zip(handle, package):
+              with ZipFile(handle) as archive:
+                  names = archive.namelist()
+                  check(len(names) == len(set(names)), 'duplicate ZIP member')
+                  qa = json.loads(archive.read('NATIVE-ACCEPTANCE.json'))
+                  check(qa['version'] == package['version'] and qa['passed'] is True and qa['unlicensedStartBlocked'] is True,
+                        'native acceptance version/entitlement')
+                  system = package['platform'], package['arch']
+                  check(qa['platform'] == SYSTEMS[system] and qa['arch'] == system[1], 'native platform/architecture')
+                  guides = ['Guides/START-HERE-' + lang + '.md' for lang in ['ZH','EN']]
+                  check(all(archive.read(guide).strip() for guide in guides), 'buyer guides')
+                  evidence = {'nativeVersion': qa['version'], 'guides': guides}
+                  if system[0] == 'Mac':
+                      root = 'Adaptive Trading Bot Live Customer.app/Contents/'
+                      plist = plistlib.loads(archive.read(root + 'Info.plist'))
+                      evidence['bundleVersion'] = plist['CFBundleVersion']
+                      wb = archive.read(root + 'Resources/app-runtime/products/live-customer-license/workbench.mjs').decode()
+                      check(re.search(r"export\s+const\s+VERSION\s*=\s*['\"]" + re.escape(qa['version']) + r"['\"]", wb),
+                            'bundled workbench version')
+                      check(archive.getinfo(root + 'MacOS/' + plist['CFBundleExecutable']).external_attr >> 16 & 0o111,
+                            'macOS executable mode')
+                  else:
+                      suffix, magic = ('.exe', b'MZ') if system[0] == 'Windows' else ('.deb', b'!<arch>\n')
+                      targets = [name for name in names if '/' not in name and name.endswith(suffix)]
+                      check(len(targets) == 1, 'native installer')
+                      name = targets[0]
+                      with archive.open(name) as inner:
+                          prefix = inner.read(len(magic))
+                          check(prefix == magic, 'native installer format')
+                          digest = sha256(prefix)
+                          for chunk in iter(lambda: inner.read(1024 * 1024), b''):
+                              digest.update(chunk)
+                      check(digest.hexdigest() + '  ' + name in archive.read('SHA256SUMS.txt').decode().splitlines(),
+                            'inner installer hash')
+                      evidence.update(installer=name, installerSha256=digest.hexdigest())
+                  return evidence
+          
+          
+          PACKAGES = [{'file': 'AdaptiveTradingBot-Live-Buyer-Windows-x64.zip', 'version': '0.4.2.2-customer', 'platform': 'Windows', 'arch': 'x64', 'bytes': 121946227, 'sha256': '7b4a24bbe6f0615b524194c96a45258815623808c0fb8784f4b48c8240624bd8'}, {'file': 'AdaptiveTradingBot-Live-Buyer-Linux-x64.zip', 'version': '0.4.2.2-customer', 'platform': 'Linux', 'arch': 'x64', 'bytes': 102043973, 'sha256': '346e86e0b80b3a6ac54f8bb4e61341875231ef5437b56e30a41c54db422b4ac7'}, {'file': 'AdaptiveTradingBot-Live-Buyer-Mac-arm64.zip', 'version': '0.4.2.2-customer', 'platform': 'Mac', 'arch': 'arm64', 'bytes': 121613160, 'sha256': 'f6774c20402fa73ecf5852786eb1ab2df33d6bf52e863aa043f99cb50e3e82fc'}, {'file': 'AdaptiveTradingBot-Live-Buyer-Mac-x64.zip', 'version': '0.4.2.2-customer', 'platform': 'Mac', 'arch': 'x64', 'bytes': 127482859, 'sha256': '89f80f978b1f100ed77fcbf6d1c2873fa050e3ab7eddbaf263bacfc17d1a4795'}]
+          import urllib.request
+          def verify_one(p):
+              url=BASE+p['file']
+              chunks=sha256()
+              receipts=[]
+              for method in ('HEAD','GET'):
+                  req=urllib.request.Request(url, method=method,headers={'User-Agent':'Adaptive-Public-Download-Verification/2','Accept-Encoding':'identity'})
+                  for attempt in range(3):
+                      try:
+                          with urllib.request.urlopen(req,timeout=90) as response:
+                              assert response.status==200 and response.geturl()==url
+                              assert response.headers['X-Package-Version']==p['version'] and int(response.headers['Content-Length'])==p['bytes']
+                              assert response.headers['X-Package-SHA256']==p['sha256'] and p['file'] in response.headers['Content-Disposition']
+                              receipt={'url':url,'version':p['version'],'method':method,'status':200}
+                              if method=='GET':
+                                  chunks=sha256()
+                                  with TemporaryFile() as archive:
+                                      for data in iter(lambda:response.read(1048576),b''):
+                                          archive.write(data);chunks.update(data)
+                                      assert archive.tell()==p['bytes'] and chunks.hexdigest()==p['sha256']
+                                      archive.seek(0)
+                                      receipt.update(inspect_zip(archive,p))
+                                  receipt.update(bytes=p['bytes'],sha256=chunks.hexdigest())
+                              receipts.append(receipt)
+                              break
+                      except Exception:
+                          if attempt==2: raise
+                          time.sleep(2)
+              return receipts
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              records=list(pool.map(verify_one,PACKAGES))
+          print('WHOP_VERIFIED='+json.dumps({'heads':[v[0] for v in records],'fullDownloads':[v[1] for v in records],
+               'verifiedAt':datetime.now(timezone.utc).isoformat()},separators=(',',':')),flush=True)
+          PY
