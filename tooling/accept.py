@@ -83,9 +83,24 @@ else:
     meta.update(CFBundleVersion=VERSION, CFBundleShortVersionString=VERSION, ElectronAsarIntegrity=load_plist(donor)["ElectronAsarIntegrity"])
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(meta))
 verify_layout(app)
-# Each nested Electron binary comes from a previously distributed native app.
-# Rebuild its enclosing ad-hoc signature after updating the resources.
-run("codesign", "--force", "--sign", "-", "--timestamp=none", app)
+# Older customer packages include unsigned helpers or a framework whose prior
+# resource seal is incomplete. Sign native components from the inside out.
+mach_headers = {bytes.fromhex(value) for value in ("feedface","cefaedfe","feedfacf","cffaedfe","cafebabe","bebafeca","cafebabf","bfbafeca")}
+nested = []
+for item in app.rglob("*"):
+    if item.is_symlink(): continue
+    if item.is_dir():
+        if item.suffix in {".framework",".app",".xpc",".appex"}: nested.append(item)
+    elif item.is_file() and (item.suffix == ".dylib" or (item.stat().st_mode & 0o111)):
+        with item.open("rb") as binary:
+            if binary.read(4) in mach_headers: nested.append(item)
+for component in [*sorted(nested,key=lambda path:len(path.parts),reverse=True),app]:
+    if component != app and subprocess.run(["codesign","--verify","--strict",component],capture_output=True).returncode == 0:
+        continue
+    args = ["codesign","--force","--sign","-","--timestamp=none"]
+    if subprocess.run(["codesign","-d",component],capture_output=True).returncode == 0:
+        args.append("--preserve-metadata=entitlements,flags")
+    run(*args,component)
 run("codesign","--verify","--deep","--strict",app)
 qa_dir=BUILD/"native-qa"
 qa_dir.mkdir()
