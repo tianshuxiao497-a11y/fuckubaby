@@ -1,0 +1,110 @@
+name: Mac buyer binary acceptance 1.0.1
+on:
+  push:
+    branches: [codex/mac-binary-qa-101]
+permissions: {}
+jobs:
+  input:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 29
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the exact complete application from the publisher's draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo_api="repos/$GITHUB_REPOSITORY"
+          tag="v1.0.1-live-mac-acceptance"
+          release_id=$(gh api "$repo_api/releases?per_page=70" | jq -er --arg tag "$tag" '.[] | select(.draft and .tag_name==$tag) | .id')
+          gh api "$repo_api/releases/$release_id/assets?per_page=100" > assets.json
+          id=$(jq -er --arg name "AdaptiveTradingBot-Live-1.0.1-mac-runtime.zip" '.[] | select(.name==$name and .state=="uploaded" and .size==455568) | .id' assets.json)
+          gh api -H "Accept: application/octet-stream" "$repo_api/releases/assets/$id" > candidate.zip
+          echo "143ce9d33cc441dd26b166d04800e418695ae0d915c8d0fcc5fa6809b1a7ef44  candidate.zip" | sha256sum -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-binary-input
+          path: candidate.zip
+          retention-days: 1
+          compression-level: 0
+  mac:
+    needs: input
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-binary-input
+          path: input
+      - name: Sign and validate the two-architecture native distribution
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          OUT_DIR: output
+          CANDIDATE_SHA256: 143ce9d33cc441dd26b166d04800e418695ae0d915c8d0fcc5fa6809b1a7ef44
+          MANIFEST_SHA256: 82396f0b6f6d2a11be632a2850458ff2cc72e7bc3c4795adf2fedb4fc52a2bcd
+          ASAR_SHA256: 5cf6d57ca557ed35d0780092f063d9e67a3fed6910aa12e33f86b065a289829a
+          HEADER_SHA256: 7100440307b236851fe957505a483226e29d9cf7c9c3ac0c12df4dec1da85ab3
+        run: python tooling/accept.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-buyer-${{ matrix.arch }}
+          path: output/
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+  publish:
+    needs: mac
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mac-buyer-*
+          merge-multiple: true
+          path: downloads
+      - name: Publish verified Mac applications and matching native receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v1.0.1-live-customer-mac-native
+        shell: bash
+        run: |
+          cd downloads
+          for arch in arm64 x64; do
+            jq -e '.breakoutControls and .buyerZipOpenedAndRetested and .manifestSha256=="82396f0b6f6d2a11be632a2850458ff2cc72e7bc3c4795adf2fedb4fc52a2bcd"' "RESULT-Mac-$arch.json"
+            file=$(jq -er '.file' "RESULT-Mac-$arch.json")
+            test "$file" = "AdaptiveTradingBot-Live-Buyer-Mac-$arch-1.0.1.zip"
+            test "$(jq -er '.gitHubRun' "RESULT-Mac-$arch.json")" = "$GITHUB_RUN_ID"
+            echo "$(jq -er '.sha256' "RESULT-Mac-$arch.json")  $file" | sha256sum -c -
+          done
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq '.targetCommitish')" = "$GITHUB_SHA"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'Adaptive Trading Bot Live 1.0.1 · Mac' --notes 'Verified Intel and Apple Silicon desktop applications with Chinese and English buyer guides. Each ZIP was extracted, opened, and checked on its matching native macOS architecture. Ad-hoc signatures, no Developer ID notarization.'
+          fi
+          for file in *.zip RESULT-Mac-*.json; do
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            digest=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets | jq -r --arg name "$file" '.assets[] | select(.name==$name) | .digest')
+            if test -z "$digest"; then gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$file"; fi
+            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets | jq -r --arg name "$file" '.assets[] | select(.name==$name) | .digest')" = "sha256:$sha"
+          done
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets | jq '.assets|length')" = 4
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false

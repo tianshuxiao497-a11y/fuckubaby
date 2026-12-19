@@ -1,9 +1,0 @@
-{
-  "font": "Noto Sans SC",
-  "license": "SIL OFL 1.1",
-  "subset": "Static user-interface glyphs; retrieved using Google Fonts text subsetting",
-  "glyphCount": 707,
-  "sha256": "7ef12f01769920ca1c2f94fcc79e721380e4476c61a20dc86bcb04cd7a54da06",
-  "source": "https://fonts.google.com/noto/specimen/Noto+Sans+SC",
-  "licenseSource": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/OFL.txt"
-}
